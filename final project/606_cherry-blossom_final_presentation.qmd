@@ -35,7 +35,7 @@ editor_options:
 ###################################################
 
 #pulling data from repo
-location <- "https://raw.githubusercontent.com/troy-tournat/DATA606/refs/heads/main/final project"
+location <- "https://raw.githubusercontent.com/troy-tournat/DATA606/refs/heads/main/final%20project/"
 
 #location <- "~/Desktop/CUNY/606/final project/"
 #storing passwords 

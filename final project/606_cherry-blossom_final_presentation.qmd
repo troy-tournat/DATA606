@@ -1,0 +1,866 @@
+---
+title: "Are Japan's Cherry Blossoms Blooming Earlier?"
+subtitle: "DATA 606 Final Project: A One-Way ANOVA of Full Bloom Timing, 1966–2025"
+author: "Troy Tournat"
+date: today
+date-format: "YYYY-MM-DD"
+format:
+  revealjs:
+    theme: default
+    df-print: paged
+    toc: false
+    code-block-bg: true
+    code-block-border-left: "#ffb7c5"
+    embed-resources: true
+    slide-number: true
+    navigation-mode: linear
+    controls: true
+    controls-layout: bottom-right
+    scrollable: true
+    smaller: true
+execute:
+  echo: false
+  warning: false
+  message: false
+editor: visual
+editor_options:
+  chunk_output_type: console
+---
+
+```{r, code for analysis with draft notes}
+#| include: false
+
+###################################################
+#  Set up & import data
+###################################################
+
+#pulling data from repo
+location <- "https://raw.githubusercontent.com/troy-tournat/DATA606/refs/heads/main/final project"
+
+#location <- "~/Desktop/CUNY/606/final project/"
+#storing passwords 
+#usethis::edit_r_environ()
+
+
+#Install packages needed 
+pacman::p_load(
+  # Package Install and Management
+  pacman,           # package install/load
+  janitor,          #clean up data names 
+  skimr,
+  tidyverse, 
+  # install.packages("remotes")
+  #remotes::install_github("easystats/report") # You only need to do that once
+  report # Load the package every time you start 
+)
+
+# load data
+first <- read_csv(paste0(location, "sakura_first_bloom_dates.csv"), show_col_types = FALSE)
+full <- read_csv(paste0(location, "sakura_full_bloom_dates.csv"), show_col_types = FALSE)
+
+
+###################################################
+#  Initial data cleaning
+###################################################
+
+##first bloom 
+#cleaning names  
+first <- first |>
+  filter(`Currently Being Observed`== TRUE)%>% 
+  rename(thirty_yr_avg = `30 Year Average 1991-2020`)%>% #manually fix
+  rename_with(\(nm) paste0("yr_", nm), .cols = matches("^\\d")) %>% #add year before date using shorthand where the columns match any single digit \\d
+  clean_names()
+
+## full bloom
+#cleaning names  
+full <- full |>
+  filter(`Currently Being Observed`== TRUE)%>% 
+  rename(thirty_yr_avg = `30 Year Average 1991-2020`)%>% 
+  rename_with(\(nm) paste0("yr_", nm), .cols = matches("^\\d")) %>% 
+  clean_names()
+
+#merge and create wide datset
+cherry_wide <- bind_rows(list(first = first, full = full), .id = "stage")
+
+
+#clean up 30 year average (1991 - 2020)
+cherry_wide <- cherry_wide%>% 
+  mutate(md = str_squish(thirty_yr_avg)) |>     # "5  4" -> "5 4"
+  separate(md, into = c("month", "day"), sep = " ",
+           convert = TRUE, remove = FALSE) |>   # month and day become integers
+  mutate(
+    date_dummy = make_date(2001, month, day),   # 2001 is a placeholder year only
+    thirty_yr_avg = format(date_dummy, "%y-%m-%d") # "05-04" as text, if you need MM-DD
+  )%>% 
+  dplyr::select(-md, -date_dummy, -month, -day)  
+
+
+#Transform to long dataset 
+cherry_long <- cherry_wide |>
+  pivot_longer(
+    cols = matches("^yr_\\d+$"),
+    names_to = "year",
+    names_transform = readr::parse_number,
+    values_to = "date"
+  ) |>
+  pivot_wider(
+    id_cols = c(site_name, year),
+    names_from = stage,
+    values_from = c(date, thirty_yr_avg),
+    names_glue = "{.value}_{stage}"
+  ) |> 
+  rename(
+    first_bloom = date_first,
+    full_bloom = date_full,
+    first_avg = thirty_yr_avg_first,
+    full_avg = thirty_yr_avg_full
+  )
+
+
+#transform dates to days of the year 
+#modify class from POSIXct to date
+cherry_long$first_bloom <- ymd(cherry_long$first_bloom)
+cherry_long$full_bloom <- ymd(cherry_long$full_bloom)
+cherry_long$first_avg <- ymd(cherry_long$first_avg)
+cherry_long$full_avg <- ymd(cherry_long$full_avg)
+
+
+#day of the year 
+cherry_long$first_bloom_day <- yday(cherry_long$first_bloom) -
+  (leap_year(cherry_long$first_bloom) & month(cherry_long$first_bloom) > 2)  #accounting for leap years 
+cherry_long$full_bloom_day <- yday(cherry_long$full_bloom) -
+  (leap_year(cherry_long$full_bloom) & month(cherry_long$full_bloom) > 2) #accounting for leap years \
+cherry_long$first_avg <- yday(cherry_long$first_avg)
+cherry_long$full_avg <- yday(cherry_long$full_avg)
+
+
+#turn years into groups and add to data, should be 4 groups, 15 years each
+breaks <- c(1965, 1980, 1995, 2010, 2025)   #bins are (lower, upper]
+labels <- c("1966-1980", "1981-1995", "1996-2010", "2011-2025")
+
+cherry_long_group <- cherry_long |>
+  mutate(
+    year_group = cut(year, breaks = breaks, labels = labels, right = TRUE)
+  ) |>
+  filter(!is.na(year_group))   #drops 1953-1965
+
+cherry_long_group |> 
+  distinct(year, year_group) |> 
+  count(year_group)
+
+###################################################
+#  Mutating and adding variables
+###################################################
+
+#--30 year baseline added and QA checked----------- 
+
+cherry_long_group_check <- cherry_long_group |>
+  group_by(site_name) |>
+  mutate(
+    # baseline from your own data: the site's mean full bloom day, 1991-2020
+    full_anom_data = full_bloom_day -
+      mean(full_bloom_day[year >= 1991 & year <= 2020], na.rm = TRUE)
+  ) |>
+  ungroup() |>
+  mutate(
+    # baseline from the published normal (numeric day of year)
+    full_anom_jma = full_bloom_day - full_avg)
+
+
+baseline_check <- cherry_long_group_check |>
+  group_by(site_name) |>
+  summarise(
+    baseline_data = round(mean(full_bloom_day[year >= 1991 & year <= 2020], na.rm = TRUE), 0),
+    baseline_jma  = mean(full_avg, na.rm = TRUE),    # constant within a site
+    diff          = baseline_data - baseline_jma,
+    n_obs_91_20   = sum(!is.na(full_bloom_day[year >= 1991 & year <= 2020]))
+  ) |>
+  arrange(desc(abs(diff)))
+
+#want to see as close to 0 as possible
+summary(baseline_check$diff)
+
+
+##Interpretation: confirmed that 30 year average in dataset is the correct standard. Will go ahead and use it
+
+
+#--Create distance from the 30 year average--------
+
+#--------------------------------------------------
+#Using 30 year average as the baseline blooms is centered on.
+#DQ check: We have a 30 year average in the data, but double checking that it is the baseline to use. Create baseline and sites_n. Site mean bloom day over all years - site yearly value 
+#we are using 1991-2020 as the baseline according to the JMA as the current standard #check between self calc and data
+#-----------------------------------------------------
+
+#At every site subtract the 30 year average from the site's bloom day over all years (accounting for leap years). This will give us each site's distance from the average where "-" is less days than the 30 year average "+" more days than the 30 year average 
+
+cherry_final <- cherry_long_group |>
+  group_by(site_name) |>
+  mutate(
+     full_baseline_distance = full_bloom_day - full_avg, 
+     first_baseline_distance = first_bloom_day - first_avg) |>
+  ungroup()
+
+#--yearly mean of baseline distance at each site--- 
+
+#Then, take the yearly mean of the baseline distance calculated at each site, removing any na.  
+
+#break into two subsets with year averages and sites 
+full_final <- cherry_final |>
+  group_by(year, year_group) |>
+  summarise(avg_full = round(mean(full_baseline_distance, na.rm = TRUE), 2),
+            n_sites  = sum(!is.na(full_baseline_distance)), .groups = "drop") |>
+  arrange(year)
+
+first_final <- cherry_final |>
+  group_by(year, year_group) |>
+  summarise(avg_first = round(mean(first_baseline_distance, na.rm = TRUE), 2),
+            n_sites  = sum(!is.na(first_baseline_distance)), .groups = "drop") |>
+  arrange(year)
+
+
+###################################################
+#  EXPLORATORY DATA ANALYSIS 
+###################################################
+
+#--Vectors for color schemes to use----------------
+group_cols <- c(
+  "1966-1980" = "#d9a6c0",
+  "1981-1995" = "#c27a9f",
+  "1996-2010" = "#a24d74",
+  "2011-2025" = "#6e2a4a"
+  )
+
+group_cols_dif <- c(
+  "1966-1980" = "#f7a8c0",  # sakura petal pink
+  "1981-1995" = "#6b9b5a",  # young-leaf green (the hazakura stage after the petals fall)
+  "1996-2010" = "#3f6fa3",  # spring-sky blue
+  "2011-2025" = "#4a1f4d"   # deep plum, like yozakura (blossoms at night)
+)
+
+group_cols_dif1 <- c(
+  "1966-1980" = "#fbc4d4",  # pale sakura pink
+  "1981-1995" = "#a8cf94",  # soft leaf green
+  "1996-2010" = "#8fb4dc",  # light spring-sky blue
+  "2011-2025" = "#a77bad"   # soft mauve-plum
+)
+
+
+#--summary stats------------------------------------ 
+skim(full_final)
+
+#--Data visualizations------------------------------
+#What is the average day of the full bloom by year group? We are using 1991-2020 as the baseline according to the JMA as the current standard
+#drop sites and make sure levels are correct 
+full_final_graph <- full_final %>%
+  dplyr::select(-n_sites)
+#%>%
+  #dplyr::mutate(
+  #  year_group = factor(
+  #    year_group,
+  #    levels = c("1966-1980", "1981-1995", "1996-2010", "2011-2025")
+ 
+
+y_lab <- "Distance from normal baseline (days)\n(− earlier, + later)"
+sub_lab <- "Compared to normal baseline, by year group"
+
+#graph 1 - scatterplot
+scatterplot <- ggplot(full_final_graph) +
+  aes(x = year, y = avg_full, color = year_group) +
+  geom_vline(xintercept = c(1980.5, 1995.5, 2010.5), color = "grey75", linewidth = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "black") +
+  geom_point(size = 2) +
+  scale_color_manual(values = group_cols_dif) +
+  scale_x_continuous(breaks = c(1966, 1981, 1996, 2011, 2025)) +
+  labs(x = "Year", y = y_lab, color = "Year group") +
+  theme_bw(base_size = 16) +
+  theme(legend.position = "bottom",
+        panel.grid = element_blank(),
+        panel.border = element_rect(color = "black", fill = NA),
+        axis.ticks = element_line(color = "black"))
+
+scatterplot
+
+#graph 2 - boxplot
+boxplot <- ggplot(full_final_graph, aes(x = year_group, y = avg_full, fill = year_group)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey40") +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.12, height = 0, alpha = 0.5) +
+  stat_summary(fun = median, geom = "text",
+               aes(label = after_stat(sprintf("%.1f", y))),
+               position = position_nudge(x = -0.42), hjust = 1, size = 5.5) +
+  scale_x_discrete(expand = expansion(add = c(0.9, 0.5))) +
+  scale_fill_manual(values = group_cols_dif1) +
+  labs( x = "Year group", y = y_lab) +
+  theme_bw(base_size = 18) +
+  theme(legend.position = "none")
+boxplot
+
+#graph 3 - Q-Q plots
+qqplot <- ggplot(full_final_graph, aes(sample = avg_full)) +
+  stat_qq(aes(fill = year_group), shape = 21, color = "grey30", size = 3.5) +
+  stat_qq_line(color = "grey40") +
+  facet_wrap(~ year_group) +
+  scale_fill_manual(values = group_cols_dif) +
+  labs(
+       x = "Theoretical quantiles", y = y_lab) +
+  theme_bw(base_size = 18) +
+  theme(legend.position = "none")
+qqplot
+####Interpretation:
+
+#summary stats: Year groups (`year_group`) are correctly in 15 year intervals equally from 1966 to 2025. The full bloom averages at each site then by year are centered on the standard 30 year average baseline where - is earlier than the average and + is later than the average (`avg_full`). The mean from 1966-2025 is 0.8 and slightly later than the 30 year average. Looking at the histogram of avg_full in skim( ) the distribution is normal. Finally, our site number mean is 56.8 sites over this period.
+
+#data visualization: There is a clear negative association between average full bloom day compared to the 30 year average and year group where earlier groups saw more blooms later than the average and later years saw more blooms earlier than the average
+
+
+###################################################
+#  INFERENCE
+###################################################
+
+#Hypothesis 1:
+
+ #Ho: μ\[1966-1980\] = μ\[1981-1995\] = μ\[1996-2010\] = μ\[2011-2025\] (⇒ The average full bloom (compared to the standard) is the same across all year groups)
+
+ #Ha: at least one mean is different (⇒ The average full bloom (compared to the standard) is different between at least one pair of year groups)
+
+
+#--ANOVA test---------------------------------------
+
+anova <- aov(avg_full ~ year_group, data = full_final)
+summary(anova)
+report(anova)
+
+
+##Interpretation:
+
+#Reading the table: 
+#Sum of squares error (SSE): unexplained variability within groups. SSE = SST-SSG Sum of squares groups. 
+##The variability in full bloom day across japan compared to the 30 year average that's attributed to the year groups is 625.2
+
+#(SSG): measures the variability between groups, thought as the variability in the response variable explained by the explanatory variable.
+##The variability in full bloom day across japan compared to the 30 year average that's attributed to the year groups is 301.3
+
+#(SST): the sum of the (value of the response variable for each observation - grand mean of response variable)\^2
+##The total variability in full bloom day across japan compared to the 30 year average is 301.3 + 625.2 = 926.5
+
+#SSG/SST = percentage explained Sum of Squared total
+##301.3/ 926.5 = 32.5% is explained by year groups
+
+#Mean squares: average variability between and within groups, calculated as the total variability (sum of squares) scaled by degrees of freedom - group: 
+##MSG = SSG/dfg --\> 100.43 
+##error: MSE = SSE/dfe --\> 11.16
+
+#f-score: MSG/MSE --\> 100.43/11.16 = 8.996
+
+#p-value: the probability of at least as large a ratio between the between and within group variables if all means of all groups were equal. // probability of observed or more extreme outcome given the null hypothesis is true.
+##p\< 0.001
+
+#Conclusions: We will reject the null, the data provides convincing evidence that at least one pair of population means are different from each other.
+
+
+#--Check ANOVA conditions and fit------------------------
+
+#1) Independence within and between groups?
+
+#within groups: sampled observations must be independent from each other - do we have random sample or assignment? Do each sample size is less than 10% of population (with out replacement) 
+
+#between groups: the groups must be independent from eachother (non-paired) If groups dependent? If so, use repeated measures anova
+
+res_anova <- residuals(anova)
+acf(res_anova)
+Box.test(res_anova, lag = 1, type = "Ljung-Box")
+  
+##Interpretation: since this is observational data with every year observed we don't have a random sample. Regarding independence, years can be correlated, I have checked below and the residuals from the ANOVA showed no evidence of autocorrelation between neighboring years (p=0.52). Also, each site is correlated, but after taking the mean of the yearly baseline distance from the 30 year average this should be okay. 
+  
+
+  
+#2) Normal? 
+#visually check using normal probability plots qqplot between each year groups and the residual. #distribution of response variables with in each group should be approx normal. 
+
+#exploratory data visual - graph 3
+qqplot
+
+qqnorm(res_anova)
+qqline(res_anova)
+
+
+##Interpretation: All year groups diverge from the normal when looking at qq plots. When looking at the residual there is still some deviation. We'll test whether the data came from a normal distirbution or not using the Shapiro-Wilk test.
+
+#using the Shapiro-Wilk test to determine whether the data came from a normal distribution or not 
+
+shapiro.test(anova$residuals)
+
+#Interpretation: P-value of the Shapiro-Wilk test on the residuals is larger than the usual significance level of 
+#α=5%, so we do not reject the hypothesis that residuals follow a normal distribution (p-value = 0.405).
+
+
+#3) constant variance
+#variability across groups \<- especially important if sample sizes differ
+
+#sites 
+skim(full_final$n_sites)
+
+#boxplot of average first bloom by year_groups
+boxplot
+
+#Levene's test where Ho: the variances are equal or Ha: at least one variance is different 
+library(car)
+leveneTest(avg_full ~ year_group, data = full_final)
+
+##interpretation: sites are between 51 - 58, and year groups are all groups of 15 and our boxplots show that there is approximately equal variance, but can also do a test.Levene test was not significant, so the variances are equal 
+
+
+
+#--Multiple comparisons - which year group means differ? ------------------------
+
+#Will use Dunnet's test, which only makes comparison with our reference group (most recent 15 year group). This already accounts for a more stringent significance level
+
+#We increase type 1 error rate --\> so we need a correction for a more stringent significance level, adjust alpha by the number of comparisons being considered. The Dunnet's test has this adjustment.
+
+#comparing: - the p-values from each test to the modified significance level
+
+#Hypothesis 2: 
+#Ho: u\[1966-1980\] - u\[2011-2025\] = 0 ; u\[1981-1995\] - u\[2011-2025\] = 0 ; u\[1996-2010\] - u\[2011-2025\] = 0
+
+#Ha: u\[1966-1980\] - u\[2011-2025\] ne 0 ; u\[1981-1995\] - u\[2011-2025\] ne 0 ; u\[1996-2010\] - u\[2011-2025\] ne 0
+
+
+#Set up 
+library(multcomp)
+
+# which group is the reference right now? (the first level)
+levels(full_final$year_group)
+
+# make 2011-2025 the reference
+full_final$year_group <- relevel(factor(full_final$year_group, ordered = FALSE),
+                                 ref = "2011-2025")
+
+#test 
+anova2 <- aov(avg_full ~ year_group, data = full_final)
+post_test <- glht(anova2, linfct = mcp(year_group = "Dunnett"))
+summary(post_test)
+
+
+#visual 
+ci <- as.data.frame(confint(post_test)$confint)
+ci$group <- sub(" - 2011-2025", "", rownames(ci))
+
+# adjusted p-values, in the same row order as the intervals
+ci$p_adj   <- as.numeric(summary(post_test)$test$pvalues)
+ci$p_label <- ifelse(ci$p_adj < 0.001, "p < 0.001",
+                     paste0("p = ", formatC(ci$p_adj, format = "f", digits = 3)))
+ci$ci_label <- sprintf("CI:[%.1f, %.1f]", ci$lwr, ci$upr)
+
+
+Dunnett_test_graph <- ggplot(ci, aes(x = Estimate, y = group, color = group)) +
+  geom_vline(xintercept = 0, linetype = "dotted", color = "grey40") +
+  geom_pointrange(aes(xmin = lwr, xmax = upr), size = 0.8) +
+  geom_text(aes(label = sprintf("%.1f days later", Estimate)),
+            color = "grey20", vjust = -1.2, size = 5,
+            fontface = "bold") +                         # days above the dot
+  geom_text(aes(label = sprintf("%s, 95%% CI: %.1f to %.1f", p_label, lwr, upr)),
+            color = "grey35", vjust = 2.2, size = 4) +   # p-value and CI below
+  scale_color_manual(values = group_cols_dif) +
+  scale_y_discrete(limits = rev, expand = expansion(add = 0.8)) +
+  labs(x = "Days later than 2011–2025",
+       y = "Earlier year group",
+       title = "How Do Earlier Blocks Compare with 2011–2025?",
+       subtitle = "Dunnett's test, adjusted p-values") +
+  theme_bw(base_size = 16) +
+  theme(legend.position = "none")
+Dunnett_test_graph
+
+#interpretation: Earlier year blocks 1966-1980 (p < 0.001) and 1981-1995 (p = 0.002) significantly differed from the most recent block 2011-2025. 
+#Block 1996-2010 was not significantly different to the most recent block (p = 0.216)
+
+```
+
+```{r}
+#| label: slide-values
+#| include: false
+
+# ANOVA result values used in the slide text
+sum_anova <- summary(anova)[[1]]
+atab <- sum_anova
+ss <- sum_anova$`Sum Sq`
+grp <- tapply(full_final$avg_full, full_final$year_group, mean)
+
+# format p-value
+p_fmt <- function(p) ifelse(p < 0.001, "< 0.001", sprintf("= %.3f", p))
+```
+
+## Abstract
+
+Japanese cherry blossoms are highly sensitive to temperature, making their bloom dates valuable indicators of seasonal change and climate trends. This study investigates whether the timing of full bloom changed in 2011–2025 compared with three earlier 15-year periods (1966–1980, 1981–1995, and 1996–2010). Using standardized observational records from the Japan Meteorological Agency (JMA), I analyzed full bloom dates across sites in Japan. The dependent variable, `avg_full` (average bloom distance from normal baseline), measures the average difference between each site's annual full bloom date and its 1991–2020 normal baseline. The independent variable, `year_group`, identifies the four 15-year periods. A one-way ANOVA found statistically significant differences among the periods (F(`r sum_anova$Df[1]`, `r sum_anova$Df[2]`) = `r sprintf("%.2f", sum_anova$"F value"[1])`, p `r p_fmt(sum_anova$"Pr(>F)"[1])`), with year block explaining about `r sprintf("%.0f", 100 * ss[1] / sum(ss))`% of the variation in bloom timing. Dunnett's test showed that `r sum(ci$p_adj < 0.05)` of the three earlier periods differed significantly from 2011–2025. Full bloom averaged approximately 5.9 days later in 1966–1980 (p \< 0.001) and 4.4 days later in 1981–1995 (p = 0.002) than in 2011–2025. However, 1996–2010 was not significantly different (p = 0.216). These results suggest that full bloom now tends to arrive earlier than it did from 1966 to 1995. Although long-term phenological records help track seasonal shifts and potential climate change impacts, this observational study cannot establish causation. Future research could incorporate weather data to investigate the relationship between temperature and bloom timing.
+
+```{=html}
+<style>
+.reveal .slides section ol { margin-left: 1.5em; }
+</style>
+```
+
+## Overview
+
+1.  Introduction and research question
+2.  Data collection, variables and preparation
+3.  Summary statistics and visualizations
+4.  Statistical analysis
+5.  Conclusion, limitations and next steps
+
+# Introduction
+
+## Background
+
+- Will the cherry blossoms be blooming when I visit Japan in **March 2027**?
+- **Why cherry blossoms?** Bloom dates are very sensitive to weather, so long-term records help show the effects of climate change
+- **Phenology:** the study of when seasonal events, like blooming, happen and how that timing changes
+- **Kyoto:** records reaching back to **812 CE**, likely the world's longest of their kind
+- **My data:** Japan Meteorological Agency (JMA) observations from sites across Japan
+- **This study:** an observational look at whether full bloom timing has changed
+
+::: aside
+Sources: [Smithsonian](https://www.smithsonianmag.com/smart-news/in-japan-a-new-steward-for-1200-years-of-cherry-blossom-data-has-been-found-sustaining-a-climate-change-research-project-180988607/); [JIRCAS](https://www.jircas.go.jp/en/program/proc/blog/20240401); [Primack et al. (2009)](https://www.sciencedirect.com/science/article/abs/pii/S0006320709001517)
+:::
+
+## Research Question
+
+Has the timing of the full bloom day for Japanese cherry blossoms changed significantly in the most recent 15-year block (2011–2025) compared with 1966–1980, 1981–1995 and 1996–2010?
+
+# Data
+
+## Data Collection
+
+- **Source:** Japan Meteorological Agency (JMA), with records since 1953, published each year
+- **Sample tree:** one designated tree per station with at least one backup, usually on station grounds. Speices are mainly *Somei-yoshino*, *Hikan-zakura* (Okinawa to Amami), and *Ezo-yamazakura* (parts of Hokkaido).
+- **First bloom:** first day 5–6 or more flowers are open on the sample tree. Blooms from the trunk or roots don't count
+- **Full bloom:** first day about 80% or more of the buds have opened
+- **Reporting:** observations are normally reported the same day
+- **Normal baseline:** 30-year average (first or full bloom) between 1991–2020, rounded to a whole day (leap years)
+- **Dataset:** downloaded from [Kaggle](https://www.kaggle.com/datasets/ryanglasnapp/japanese-cherry-blossom-data). It was translated from JMA dataset in python
+
+::: aside
+Method: [JMA observation guidelines (December 2021)](https://www.data.jma.go.jp/sakura/data/shishin.pdf), translated by Claude
+:::
+
+## Variables
+
+:::::: columns
+::: {.column width="54%"}
+**Dependent (outcome)**
+
+- **Average bloom distance from normal baseline:** How much earlier or later than normal baseline did cherry blossoms reach full bloom each year?
+- Numeric, in days (**negative** = earlier than normal, **positive** = later)
+:::
+
+::: {.column width="1%"}
+:::
+
+::: {.column width="40%"}
+**Independent (predictor)**
+
+- **Year group:** categorical, four 15-year blocks
+- **Year:** numeric, 1966–2025, used to form the blocks
+:::
+::::::
+
+## Preparing the Data
+
+**Full bloom data**
+
+1.  Kept only sites that are still being observed
+2.  Converted dates to day of year, adjusting for leap years (JMA's rule)
+3.  Kept 1966–2025, grouped into four 15-year blocks (dropped 1953–1965)
+4.  Subtracted each site's normal baseline\* from its bloom day in every year **Negative** = earlier than normal baseline; **positive** = later
+5.  Averaged these differences across sites for each year, removing missing values
+
+\***QA: Checking the normal**
+
+- I recalculated normal baseline and compared it with the published value
+- Largest difference: `r max(abs(baseline_check$diff), na.rm = TRUE)` days
+- I used the published normal baseline
+
+## Supplemental Slide
+
+#### Dependent Variable Creation: Average bloom distance from normal baseline
+
+1)  Compare: each site's bloom date with its own normal baseline (30 year 1991-2000 average)
+2)  Average: those differences across all reporting sites
+3)  Result: one value per year, 1966–2025
+
+One Year's Value
+
+| Site | Normal baseline    | Full bloom that year | Difference (days) |
+|:-----|:-------------------|:---------------------|------------------:|
+| A    | April 4 (day 94)   | March 30 (day 89)    |                −5 |
+| B    | April 10 (day 100) | April 8 (day 98)     |                −2 |
+| C    | March 28 (day 87)  | March 29 (day 88)    |                +1 |
+| D    | April 2 (day 92)   | No date reported     |          Left out |
+
+**Average across reporting sites:** (−5 − 2 + 1) ÷ 3 = **−2 days**
+
+That year, full bloom was about 2 days earlier than normal. This is repeated for every year from 1966 to 2025.
+
+# Exploratory analysis
+
+```{r}
+#| label: summary-values
+#| include: false
+
+sk <- skim(full_final) |> yank("numeric")
+g  <- function(v, col) sk[[col]][sk$skim_variable == v]
+
+yrs       <- sprintf("%.0f–%.0f", g("year", "p0"), g("year", "p100"))
+mean_sd   <- sprintf("%.2f (%.2f)", g("avg_full", "mean"), g("avg_full", "sd"))
+med_iqr   <- sprintf("%.2f (%.2f, %.2f)", g("avg_full", "p50"), g("avg_full", "p25"), g("avg_full", "p75"))
+rng       <- sprintf("%.2f to %.2f", g("avg_full", "p0"), g("avg_full", "p100"))
+sites_ms  <- sprintf("%.1f (%.2f)", g("n_sites", "mean"), g("n_sites", "sd"))
+sites_rng <- sprintf("%.0f to %.0f", g("n_sites", "p0"), g("n_sites", "p100"))
+
+grp_mean <- tapply(full_final$avg_full, full_final$year_group, mean)
+grp_sd   <- tapply(full_final$avg_full, full_final$year_group, sd)
+grp_n    <- tapply(full_final$avg_full, full_final$year_group, length)
+f2 <- function(x) sprintf("%.2f", x)
+```
+
+## Summary Statistics
+
+```{=html}
+<style>
+.reveal .stats-left table,
+.reveal .stats-right table { font-size: 0.75em; width: 100%; }
+.reveal .stats-left table th,  .reveal .stats-left table td,
+.reveal .stats-right table th, .reveal .stats-right table td { padding: 6px 12px; }
+.reveal .stats-right table th:first-child,
+.reveal .stats-right table td:first-child { white-space: nowrap; }
+.reveal .stats-left tr:has(strong) td { background: #fbeff4; }
+.stats-sub { font-size: 0.7em; color: #666; margin-bottom: 0.6em; }
+</style>
+```
+
+::: stats-sub
+`r nrow(full_final)` years of data (`r yrs`), `r sum(sk$n_missing)` missing values
+:::
+
+:::::: columns
+::: {.column .stats-left width="41%"}
+**Numeric variables**
+
+| Measure                                   |         Value |
+|:------------------------------------------|--------------:|
+| **Average distance from normal baseline** |               |
+| Mean (SD), days                           |   `r mean_sd` |
+| Median (IQR), days                        |   `r med_iqr` |
+| Range, days                               |       `r rng` |
+| **Sites per year**                        |               |
+| Mean (SD)                                 |  `r sites_ms` |
+| Range                                     | `r sites_rng` |
+:::
+
+::: {.column width="2%"}
+:::
+
+::: {.column .stats-right width="55%"}
+**Categorical variable: year group**
+
+| Year group | Years | Mean (days) | SD (days) |
+|:-----------------|-----------------:|-----------------:|-----------------:|
+| 1966–1980 | `r grp_n["1966-1980"]` | `r f2(grp_mean["1966-1980"])` | `r f2(grp_sd["1966-1980"])` |
+| 1981–1995 | `r grp_n["1981-1995"]` | `r f2(grp_mean["1981-1995"])` | `r f2(grp_sd["1981-1995"])` |
+| 1996–2010 | `r grp_n["1996-2010"]` | `r f2(grp_mean["1996-2010"])` | `r f2(grp_sd["1996-2010"])` |
+| 2011–2025 | `r grp_n["2011-2025"]` | `r f2(grp_mean["2011-2025"])` | `r f2(grp_sd["2011-2025"])` |
+
+*Positive values = full bloom was later than the normal baseline*
+:::
+::::::
+
+## Yearly Full Bloom Differences
+
+```{r, scatterplot}
+#| echo: false
+#| fig-width: 10
+#| fig-height: 5.8
+#| fig-align: center
+#| out-width: "100%"
+
+scatterplot 
+
+```
+
+## Distribution by Year Group
+
+```{r, boxplot}
+#| fig-width: 10
+#| fig-height: 5
+#| fig-align: center
+#| out-width: "100%"
+boxplot
+
+```
+
+# Statistical Analysis
+
+::: footer
+Sources: [Supplemental videos, Ch. 7](https://fall2026.data606.net/chapters/chapter7.html); [statsandr.com](https://statsandr.com/blog/anova-in-r/#preliminary-analyses)
+:::
+
+## Hypotheses
+
+**Test 1: one-way ANOVA**
+
+- $H_0$: $\mu_{1966-1980} = \mu_{1981-1995} = \mu_{1996-2010} = \mu_{2011-2025}$
+- $H_A$: at least one mean is different
+
+**Test 2: Dunnett's multiple comparisons** (run if test 1 was significant)
+
+For each earlier block:
+
+- $H_0$: $\mu_{\text{block}} - \mu_{2011-2025} = 0$
+- $H_A$: $\mu_{\text{block}} - \mu_{2011-2025} \neq 0$
+
+## ANOVA Conditions and Fit
+
+1)  Independence
+2)  Normality
+3)  Constant variance
+
+## Condition: Independence
+
+**Within groups**
+
+- Every year is observed, so this is not a random sample
+- Averaging across sites avoids treating related sites as separate cases
+- Neighboring years: Ljung-Box p `r p_fmt(Box.test(res_anova, lag = 1, type = "Ljung-Box")$p.value)`, no evidence of autocorrelation
+
+**Between groups**
+
+- Year groups do not overlap and are not paired
+
+## Condition: Normality by Year Group
+
+```{r, qq plot}
+#| fig-width: 10
+#| fig-height: 5
+#| fig-align: center
+#| out-width: "100%"
+
+qqplot 
+```
+
+Each year group shows some deviation from the line, so the residuals are checked next.
+
+## Condition: Normality of Residuals
+
+```{r}
+#| label: qq-resid-slide
+#| fig-width: 10
+#| fig-height: 4.6
+#| fig-align: center
+
+qqnorm(res_anova)
+qqline(res_anova)
+```
+
+Shapiro-Wilk test on the residuals: p `r p_fmt(shapiro.test(anova$residuals)$p.value)`, so despite some deviation in the plot, there is no evidence against normality.
+
+## Condition: constant variance
+
+- Each year group has 15 years
+- The boxplots show similar spread
+- Levene's test: p `r p_fmt(leveneTest(avg_full ~ year_group, data = full_final)$"Pr(>F)"[1])`
+- Does not show that the variances differ
+
+## ANOVA Results
+
+Model: `aov(avg_full ~ year_group, data = full_final)`
+
+| Source | df | Sum of squares | Mean square |
+|:-----------------|-----------------:|-----------------:|-----------------:|
+| Year group | `r atab$Df[1]` | `r sprintf("%.1f", ss[1])` | `r sprintf("%.2f", atab$"Mean Sq"[1])` |
+| Residuals | `r atab$Df[2]` | `r sprintf("%.1f", ss[2])` | `r sprintf("%.2f", atab$"Mean Sq"[2])` |
+| Total | `r sum(atab$Df)` | `r sprintf("%.1f", sum(ss))` |  |
+
+- F = `r sprintf("%.2f", atab$"F value"[1])`, p `r p_fmt(atab$"Pr(>F)"[1])`
+- 32.5% of the variation in bloom distance from normal baseline (`avg_full`) is explained by year groups (`year_group`)
+- **Reject** $H_0$: at least one year group mean is different
+
+## Multiple comparisions test: Dunnett's Test Results
+
+```{r}
+#| label: dunnett-values
+#| include: false
+
+dt <- summary(post_test)$test
+```
+
+Model: `glht(anova2, linfct = mcp(year_group = "Dunnett"))`
+
+| Comparison with 2011–2025 | Difference (days) | Std. error | t value | Adjusted p |
+|:--------------|--------------:|--------------:|--------------:|--------------:|
+| 1966–1980 | `r sprintf("%.2f", ci$Estimate[1])` | `r sprintf("%.2f", dt$sigma[1])` | `r sprintf("%.2f", dt$tstat[1])` | `r sub("^p (= )?", "", ci$p_label[1])` |
+| 1981–1995 | `r sprintf("%.2f", ci$Estimate[2])` | `r sprintf("%.2f", dt$sigma[2])` | `r sprintf("%.2f", dt$tstat[2])` | `r sub("^p (= )?", "", ci$p_label[2])` |
+| 1996–2010 | `r sprintf("%.2f", ci$Estimate[3])` | `r sprintf("%.2f", dt$sigma[3])` | `r sprintf("%.2f", dt$tstat[3])` | `r sub("^p (= )?", "", ci$p_label[3])` |
+
+- **Reject** $H_0$ for 1966–1980 and 1981–1995: they differ from 2011–2025
+- **Fail to reject** $H_0$ for 1996–2010: no significant difference
+- Dunnett's test adjusts for making three comparisons
+
+## 
+
+```{r}
+#| label: dunnett-slide
+#| fig-width: 10
+#| fig-height: 4.8
+#| fig-align: center
+#| out-width: "100%"
+
+Dunnett_test_graph 
+```
+
+Earlier year blocks 1966-1980 (p \< 0.001) and 1981-1995 (p = 0.002) significantly differed from the most recent block 2011-2025.  Block 1996-2010 was not significantly different to the most recent block (p = 0.216)
+
+# Conclusion
+
+## Findings
+
+- **Yes, full bloom timing has changed** in 2011–2025 compared with earlier 15-year intervals
+- Year group differences were significant (F(`r atab$Df[1]`, `r atab$Df[2]`) = `r sprintf("%.2f", atab$"F value"[1])`, p `r p_fmt(atab$"Pr(>F)"[1])`)
+- `r sum(ci$p_adj < 0.05)` of 3 earlier blocks differed: recent blooms were about **5.9 days earlier** than 1966–1980 and **4.4 days earlier** than 1981–1995
+- No significant difference from 1996–2010
+
+## Why It Matters
+
+- Long-term records give a baseline for judging how seasons are shifting
+- Published research links earlier blooms to warming temperatures
+- **My 2027 trip!** Might not see the blooms, but we are in an el niño year, and climate change is causing them to bloom earlier, maybe?
+
+## Limitations and Next Steps
+
+**Limitations of this study**
+
+- Observational data, so the results do not show what caused the shift
+- National yearly averages hide differences between regions
+
+**Next steps**
+
+- Fit a regression model that includes weather data
+- Repeat the analysis with first bloom dates as a sensitivity check
+
+## References
+
+- Diez, D. M., Barr, C. D., & Çetinkaya-Rundel, M. (2019). *OpenIntro Statistics* (4th ed.).
+- DATA 606. Chapter 7 \[course page\]. <https://fall2026.data606.net/chapters/chapter7.html>
+- Glasnapp, R. (2025). *Japanese cherry blossom data*. Kaggle. <https://www.kaggle.com/datasets/ryanglasnapp/japanese-cherry-blossom-data>
+- Japan Meteorological Agency. (2021). *Biological seasonal observation guidelines*. <https://www.data.jma.go.jp/sakura/data/shishin.pdf>
+- Japan Meteorological Agency. (2024). *Climate Change Monitoring Report 2023*, Section 2.7. <https://www.jma.go.jp/jma/en/NMHS/ccmr/ccmr2023.pdf>
+- Japan Weather Association. <https://www.jwa.or.jp/english/news/cherry-blossom-and-full-bloom-forecast-for-2026-part-2-2/>
+- JIRCAS. <https://www.jircas.go.jp/en/program/proc/blog/20240401>
+- Nippon.com. <https://www.nippon.com/en/articles/-/19242>
+- Primack, R. B., Higuchi, H., & Miller-Rushing, A. J. (2009). The impact of climate change on cherry trees and other species in Japan. *Biological Conservation, 142*(9), 1943–1949. <https://www.sciencedirect.com/science/article/abs/pii/S0006320709001517>
+- ScienceDirect. <https://www.sciencedirect.com/science/article/pii/S2351989426000533#bib11>
+- Smithsonian Magazine. <https://www.smithsonianmag.com/smart-news/in-japan-a-new-steward-for-1200-years-of-cherry-blossom-data-has-been-found-sustaining-a-climate-change-research-project-180988607/>
+- Stats and R. ANOVA in R. <https://statsandr.com/blog/anova-in-r/#preliminary-analyses>
+
+LLM chats documenting coding, formatting, and wording support:
+
+- Anthropic. (2025). Claude Opus 4.5 \[Large language model\]. Accessed December 17, 2026. <https://claude.ai/share/4aeee0b4-9547-4cd5-bf45-4f32de218910>; <https://claude.ai/share/597fc51a-2e6a-4188-a292-207a8450e7c4>
